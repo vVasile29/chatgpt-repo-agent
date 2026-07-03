@@ -49,14 +49,14 @@ Pipeline mode asks ChatGPT to:
 1. classify context as GREEN/YELLOW/RED,
 2. stop and request exact commands if context is not GREEN,
 3. plan and critique the plan,
-4. produce a minimal unified diff,
+4. produce a minimal `chatgpt.patch` file instead of pasting a long diff into chat,
 5. review and security-audit the patch,
 6. choose exact local test and lint commands,
 7. draft a conventional commit message.
 
 ## Output discipline
 
-Only the Implementer role should include the patch. Tester and Linter should choose commands for you to run locally; they should not suggest long-running servers, watchers, sleeps, curls, or destructive commands.
+Only the Implementer role should create the patch file. The chat body should not include the patch or long diffs; it should reference `chatgpt.patch` and then list apply/test commands. If file attachments are unavailable, the agent should say so and fall back to one fenced `diff` block only. Tester and Linter should choose commands for you to run locally; they should not suggest long-running servers, watchers, sleeps, curls, or destructive commands.
 
 If test output fails later, use the normal feedback loop:
 

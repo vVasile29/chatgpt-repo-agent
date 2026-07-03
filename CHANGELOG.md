@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+Tightens generated prompt output discipline.
+
+- Pins follow-up context uploads to `.agent/compressed-context.zip` after `chatgpt-agent pack --compress` so agents do not invent random archive names
+- Instructs implementation, pipeline, feedback, and reset prompts to provide `chatgpt.patch` as a patch file instead of pasting long diffs into chat
+- Documents the patch-file-first workflow and fallback behavior when the chat interface cannot attach files
+
 ## 0.3.0
 
 Adds OpenCode-inspired role pipeline prompts for ChatGPT chat-window workflows.

@@ -7,7 +7,7 @@ Return:
 2. What you can infer from repository shape and metadata
 3. What is missing for safe implementation
 4. One exact copy-pasteable command block to run next
-5. Which zip/file the user should upload after running it
+5. The exact file to upload after running it: `.agent/compressed-context.zip`
 
 Prefer commands that use:
 - `chatgpt-agent capture name -- 'rg ... || true'`
@@ -16,3 +16,5 @@ Prefer commands that use:
 - `chatgpt-agent pack --compress main <requested outputs> <exact paths>`
 
 Do not ask the user to manually decide file paths when you can infer a command.
+
+Archive names are fixed by `chatgpt-agent`. Never invent compressed zip names; after any `chatgpt-agent pack --compress` command, ask the user to upload exactly `.agent/compressed-context.zip`.

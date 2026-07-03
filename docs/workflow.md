@@ -14,7 +14,7 @@ Then:
 
 1. Upload `.agent/compressed-context.zip` to ChatGPT.
 2. Paste `.agent/prompt.txt`.
-3. Ask for a unified diff patch.
+3. Ask for a `chatgpt.patch` file instead of an inline diff.
 4. Save the patch locally.
 
 ## Apply and verify
@@ -111,4 +111,4 @@ The pipeline prompt asks ChatGPT to act through these roles in order:
 Scout/Planner -> Plan Reviewer/Debater -> Implementer -> Reviewer -> Security Reviewer -> Tester -> Linter -> Commit Message
 ```
 
-If the context is not GREEN, ChatGPT should stop before implementation and ask for one exact `capture`/`pack` command block. If the context is GREEN, only the Implementer role should produce a unified diff patch; later roles review it and choose local commands for you to run.
+If the context is not GREEN, ChatGPT should stop before implementation and ask for one exact `capture`/`pack` command block. If the context is GREEN, only the Implementer role should produce the `chatgpt.patch` file; later roles review it and choose local commands for you to run.

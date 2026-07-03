@@ -14,13 +14,13 @@ into this tandem loop:
 chatgpt-agent scout --compress → upload scout zip → paste scout prompt
 ChatGPT tells you exactly which rg/find/pack command to run next
 chatgpt-agent pack --compress → upload targeted context zip → paste implementation prompt
-ChatGPT returns a git-apply patch
+ChatGPT provides `chatgpt.patch`
 chatgpt-agent apply/report → upload feedback zip → next patch
 
 Optional pipeline mode adds explicit planner/debater/implementer/reviewer/security/tester/linter/commit-msg roles before the patch is accepted
 ```
 
-This is intentionally **not** a fully autonomous coding agent. It is a local bridge: your machine keeps repo access, Git, tests, secrets, and build tools; ChatGPT receives focused context bundles and returns auditable unified diffs.
+This is intentionally **not** a fully autonomous coding agent. It is a local bridge: your machine keeps repo access, Git, tests, secrets, and build tools; ChatGPT receives focused context bundles and returns auditable patch files.
 
 ## Why this exists
 
@@ -147,12 +147,12 @@ Copy the command ChatGPT gave you and run it locally. Then upload the new contex
 Then generate and paste an implementation prompt:
 
 ```bash
-chatgpt-agent prompt "Update the README based on the targeted context. Return a minimal git-apply patch."
+chatgpt-agent prompt "Update the README based on the targeted context. Provide a `chatgpt.patch` file and do not paste long diffs into chat."
 ```
 
 ### 3. Apply and test the patch
 
-Save ChatGPT's patch as `chatgpt.patch`, then run:
+Download or save the provided `chatgpt.patch`, then run:
 
 ```bash
 chatgpt-agent apply chatgpt.patch "npm test"
@@ -210,7 +210,7 @@ Shortcut:
 chatgpt-agent pipeline "Implement the requested feature safely."
 ```
 
-Pipeline mode is best for non-trivial features, refactors, security-sensitive changes, and patches you want reviewed before applying. It still keeps the same local safety boundary: ChatGPT returns a unified diff, and you apply/test it locally.
+Pipeline mode is best for non-trivial features, refactors, security-sensitive changes, and patches you want reviewed before applying. It still keeps the same local safety boundary: ChatGPT provides a `chatgpt.patch` file, and you apply/test it locally.
 
 If context is not GREEN, the pipeline prompt tells ChatGPT to stop before implementation and request one exact `capture`/`pack` command block for the next upload.
 
@@ -220,7 +220,7 @@ If you already know the relevant files, skip scout mode:
 
 ```bash
 chatgpt-agent pack --compress main README.md docs src tests
-chatgpt-agent prompt "Implement X safely and return a git-apply patch."
+chatgpt-agent prompt "Implement X safely. Provide a chatgpt.patch file and do not paste long diffs into chat."
 ```
 
 Upload:
@@ -383,7 +383,7 @@ Generates an OpenCode-inspired role pipeline prompt. Use this after uploading a 
 chatgpt-agent prompt --pipeline "Implement X safely."
 ```
 
-The generated prompt preserves this project's local-first boundary: ChatGPT does not edit files or run commands. It returns a patch and exact commands for you to run locally.
+The generated prompt preserves this project's local-first boundary: ChatGPT does not edit files or run commands. It provides a `chatgpt.patch` file and exact commands for you to run locally.
 
 ### `pipeline`
 

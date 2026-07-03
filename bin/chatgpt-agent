@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.3.0"
+VERSION="0.3.1"
 AGENT_DIR="${CHATGPT_AGENT_DIR:-.agent}"
 DEFAULT_BASE="${CHATGPT_AGENT_BASE:-main}"
 
@@ -31,7 +31,7 @@ Typical tandem loop:
   # upload .agent/compressed-scout.zip and paste .agent/prompt.txt
   # ChatGPT replies with exact commands to collect needed files/searches
   chatgpt-agent pack --compress main src/relevant tests/relevant .agent/requested/search.txt
-  chatgpt-agent prompt "Implement X safely and return a git-apply patch."
+  chatgpt-agent prompt "Implement X safely. Provide a chatgpt.patch file and do not paste long diffs into chat."
   # Optional: use the OpenCode-inspired role pipeline prompt instead
   chatgpt-agent prompt --pipeline "Implement X safely."
   # upload .agent/compressed-context.zip and paste .agent/prompt.txt
@@ -499,6 +499,7 @@ Your job in this turn:
 6. The command block should collect the narrowest useful next context bundle using rg/find/git/chatgpt-agent.
 7. Prefer writing search outputs under .agent/requested/ via chatgpt-agent capture, then packing those outputs plus exact source/test paths.
 8. Ask for broad directories only when file names alone are insufficient.
+9. Archive names are fixed by chatgpt-agent; never invent compressed zip names. After `chatgpt-agent pack --compress`, tell me to upload exactly `.agent/compressed-context.zip`.
 
 Command style you may request:
 
@@ -513,7 +514,7 @@ Return format:
 - What I can infer
 - What is missing
 - Exact next command to run
-- What file to upload after running it
+- File to upload next: `.agent/compressed-context.zip`
 EOF_PROMPT
   elif [ "$mode" = "pipeline" ]; then
     cat > "$template" <<'EOF_PROMPT'
@@ -527,7 +528,7 @@ __CHATGPT_AGENT_TASK__
 Pipeline roles:
 1. **Scout/Planner** — inspect the uploaded context, infer architecture, classify context as GREEN/YELLOW/RED, and write a concrete plan. If context is not GREEN, stop and ask for one exact command block to collect missing files/searches.
 2. **Plan Reviewer / Debater** — critique the plan for unnecessary complexity, missing edge cases, compatibility, security, and test gaps. If the plan is weak, revise it before implementation.
-3. **Implementer** — produce the smallest safe unified diff patch. In this ChatGPT workflow, the implementer never edits files directly; it only returns a git-apply patch.
+3. **Implementer** — produce the smallest safe unified diff patch as an attached/downloadable file named `chatgpt.patch`. In this ChatGPT workflow, the implementer never edits files directly; it only returns a git-apply patch file.
 4. **Reviewer** — review the proposed patch for correctness, maintainability, conventions, and edge cases. If issues are found, revise the patch before continuing.
 5. **Security Reviewer** — audit the patch for injection, secrets, auth/authorization mistakes, unsafe file/path handling, data exposure, dependency risk, and privilege/logic flaws.
 6. **Tester** — choose exact local test commands for me to run. Avoid long-running servers, watchers, REPLs, sleeps, curls, background processes, or destructive commands.
@@ -536,11 +537,13 @@ Pipeline roles:
 
 Rules:
 - Do not invent files, APIs, commands, or test scripts not supported by the uploaded context.
-- If the context is YELLOW or RED, do not produce a patch. Return one copy-pasteable terminal command block using `chatgpt-agent capture`, `rg`, `find`, `git`, and `chatgpt-agent pack --compress`.
+- If the context is YELLOW or RED, do not produce a patch. Return one copy-pasteable terminal command block using `chatgpt-agent capture`, `rg`, `find`, `git`, and `chatgpt-agent pack --compress`. Tell me to upload exactly `.agent/compressed-context.zip`; do not invent another archive name.
 - If the context is GREEN, run the full role pipeline in your answer.
 - Keep role sections concise, but make each role's decision explicit.
-- Only the Implementer section may contain the patch.
-- Return code changes as a unified diff suitable for `git apply`.
+- Only the Implementer role may create the patch file.
+- Do not paste the patch or long diffs into the chat body. Attach or provide a downloadable file named `chatgpt.patch` containing the unified diff.
+- If the chat interface cannot attach files, say so and fall back to one fenced `diff` block only.
+- The patch file must be suitable for `git apply`.
 - Do not include full rewritten files unless a unified diff is impossible.
 - Include exact commands I should run after applying the patch.
 
@@ -549,13 +552,13 @@ Output format when context is not GREEN:
 - Scout/Planner findings
 - Missing context
 - Exact next command to run
-- File to upload next
+- File to upload next: `.agent/compressed-context.zip`
 
 Output format when context is GREEN:
 - Context status: GREEN
 - Planner
 - Plan Reviewer / Debater
-- Implementer patch
+- Implementer patch file (`chatgpt.patch`)
 - Reviewer
 - Security Reviewer
 - Tester commands
@@ -576,14 +579,15 @@ Workflow:
 2. Infer architecture and affected areas from the bundle.
 3. Classify current working context as GREEN/YELLOW/RED.
 4. Ask for exact missing files only if truly necessary.
-5. If enough context exists, act as Implementer and produce the smallest safe patch.
+5. If enough context exists, act as Implementer and produce the smallest safe patch as an attached/downloadable file named `chatgpt.patch`.
 6. Then act as Reviewer and critique your patch.
 7. Then act as Tester and tell me exact commands to run locally.
 
 Rules:
 - Do not invent files, functions, APIs, or behavior not shown in the context.
 - Prefer minimal changes.
-- Return code changes as a unified diff that I can apply with git apply.
+- Do not paste the patch or long diffs into the chat body. Attach or provide a downloadable file named `chatgpt.patch` containing a unified diff I can apply with `git apply`.
+- If the chat interface cannot attach files, say so and fall back to one fenced `diff` block only.
 - Include docs/test updates when relevant.
 - Separate confirmed facts from assumptions.
 - Do not include a full rewritten file unless a unified diff is impossible.
@@ -638,8 +642,9 @@ Please:
 1. Read the current diff, status, and logs.
 2. Diagnose any failures.
 3. Classify the current working context as GREEN/YELLOW/RED.
-4. Produce the next minimal git-apply unified diff patch.
-5. Include exact commands to run after applying it.
+4. Produce the next minimal git-apply unified diff as an attached/downloadable file named `chatgpt.patch`; do not paste the patch or long diffs into the chat body.
+5. If the chat interface cannot attach files, say so and fall back to one fenced `diff` block only.
+6. Include exact commands to run after applying it.
 EOF_NEXT
   rm -f "$AGENT_DIR/feedback.zip"; (cd "$AGENT_DIR/feedback" && zip -r ../feedback.zip . >/dev/null)
   compress_cmd "$AGENT_DIR/feedback" "$AGENT_DIR/compressed-feedback"
@@ -802,7 +807,8 @@ Please:
 1. Reconstruct current task state.
 2. Classify current context as GREEN/YELLOW/RED.
 3. Ask for exact missing files if needed.
-4. Otherwise produce the next minimal git-apply unified diff patch.
+4. Otherwise produce the next minimal git-apply unified diff as an attached/downloadable file named `chatgpt.patch`; do not paste the patch or long diffs into the chat body.
+5. If the chat interface cannot attach files, say so and fall back to one fenced `diff` block only.
 EOF_RESET
   rm -f "$AGENT_DIR/reset-context.zip"; (cd "$AGENT_DIR/reset" && zip -r ../reset-context.zip . >/dev/null)
   copy_text "$AGENT_DIR/reset/PROMPT.txt"; handoff "$AGENT_DIR/reset-context.zip" >/dev/null || true

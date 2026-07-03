@@ -46,7 +46,7 @@ chatgpt-agent pack --compress main .agent/requested/auth-search.txt src/auth tes
 Upload `.agent/compressed-context.zip`, then paste an implementation prompt:
 
 ```bash
-chatgpt-agent prompt "Implement the requested fix and return a minimal git-apply patch."
+chatgpt-agent prompt "Implement the requested fix. Provide a chatgpt.patch file and do not paste long diffs into chat."
 ```
 
 ## 4. Apply and report
