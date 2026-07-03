@@ -1,0 +1,773 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="0.2.1"
+AGENT_DIR="${CHATGPT_AGENT_DIR:-.agent}"
+DEFAULT_BASE="${CHATGPT_AGENT_BASE:-main}"
+
+usage() {
+  cat <<'USAGE'
+chatgpt-agent - local patch-loop bridge for ChatGPT coding workflows
+
+Usage:
+  chatgpt-agent init
+  chatgpt-agent scout [--compress] [--no-common] [base-branch]
+  chatgpt-agent prompt [--scout] "task description"
+  chatgpt-agent capture name -- "command to run"
+  chatgpt-agent pack [--compress] [--no-changed] [base-branch] [paths...]
+  chatgpt-agent apply path/to/patch.diff [test command...]
+  chatgpt-agent report [test command...]
+  chatgpt-agent compress [input-dir] [output-dir]
+  chatgpt-agent size [path]
+  chatgpt-agent handoff path/to/file.zip
+  chatgpt-agent reset-context "task description" [base-branch]
+  chatgpt-agent version
+
+Typical tandem loop:
+  chatgpt-agent init
+  chatgpt-agent scout --compress main
+  chatgpt-agent prompt --scout "Implement X safely."
+  # upload .agent/compressed-scout.zip and paste .agent/prompt.txt
+  # ChatGPT replies with exact commands to collect needed files/searches
+  chatgpt-agent pack --compress main src/relevant tests/relevant .agent/requested/search.txt
+  chatgpt-agent prompt "Implement X safely and return a git-apply patch."
+  # upload .agent/compressed-context.zip and paste .agent/prompt.txt
+  chatgpt-agent apply ~/Downloads/chatgpt.patch "npm test"
+  chatgpt-agent report "npm test"
+  # upload .agent/compressed-feedback.zip and paste the copied continuation prompt
+
+Dependencies:
+  git, bash, python3, rsync, zip
+Optional handoff helpers:
+  Debian/X11: xclip xdg-utils
+  Wayland: wl-clipboard xdg-utils
+  macOS: pbcopy/open/osascript built in
+USAGE
+}
+
+log(){ printf '%s\n' "$*" >&2; }
+fatal(){ log "Error: $*"; exit 1; }
+require(){ command -v "$1" >/dev/null 2>&1 || fatal "required command not found: $1"; }
+require_git(){ git rev-parse --show-toplevel >/dev/null 2>&1 || fatal "not inside a git repo"; }
+root(){ git rev-parse --show-toplevel; }
+
+abspath(){
+  if command -v realpath >/dev/null 2>&1; then realpath "$1"; else python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$1"; fi
+}
+
+copy_text(){
+  local f="$1"
+  if [ "${CHATGPT_AGENT_NO_CLIPBOARD:-}" = "1" ]; then
+    log "Clipboard disabled. Prompt is at: $f"
+    return 0
+  fi
+  if command -v pbcopy >/dev/null 2>&1; then
+    pbcopy < "$f" && log "Copied prompt to clipboard."
+  elif command -v wl-copy >/dev/null 2>&1; then
+    wl-copy < "$f" && log "Copied prompt to clipboard."
+  elif command -v xclip >/dev/null 2>&1; then
+    # xclip owns the X11 clipboard by keeping a helper process alive. Run it in
+    # the background so prompt generation never appears to drop into a stuck shell.
+    xclip -selection clipboard < "$f" >/dev/null 2>&1 &
+    disown || true
+    log "Copied prompt to clipboard via xclip."
+  elif command -v xsel >/dev/null 2>&1; then
+    xsel --clipboard --input < "$f" >/dev/null 2>&1 &
+    disown || true
+    log "Copied prompt to clipboard via xsel."
+  elif command -v clip.exe >/dev/null 2>&1; then
+    clip.exe < "$f" && log "Copied prompt to clipboard."
+  else
+    log "No clipboard tool found. Prompt is at: $f"
+  fi
+}
+
+handoff(){
+  local f="${1:-}"; [ -f "$f" ] || fatal "file not found: $f"
+  local abs dir; abs="$(abspath "$f")"; dir="$(dirname "$abs")"
+  if command -v pbcopy >/dev/null 2>&1; then
+    printf '%s' "$abs" | pbcopy
+    osascript -e "set the clipboard to (POSIX file \"$abs\")" >/dev/null 2>&1 || true
+    open -R "$abs" >/dev/null 2>&1 || true
+  elif command -v wl-copy >/dev/null 2>&1; then
+    printf '%s' "$abs" | wl-copy
+    xdg-open "$dir" >/dev/null 2>&1 & disown || true
+  elif command -v xclip >/dev/null 2>&1; then
+    (printf '%s' "$abs" | xclip -selection clipboard >/dev/null 2>&1) &
+    disown || true
+    xdg-open "$dir" >/dev/null 2>&1 & disown || true
+  elif command -v xsel >/dev/null 2>&1; then
+    (printf '%s' "$abs" | xsel --clipboard --input >/dev/null 2>&1) &
+    disown || true
+    xdg-open "$dir" >/dev/null 2>&1 & disown || true
+  elif command -v clip.exe >/dev/null 2>&1; then
+    printf '%s' "$abs" | clip.exe
+  fi
+  log "Upload this file to ChatGPT: $abs"
+  printf '%s\n' "$abs"
+}
+
+write_effective_ignore(){
+  mkdir -p "$AGENT_DIR"
+  cat > "$AGENT_DIR/.agentignore.effective" <<'EOF_IGNORE'
+.git
+.agent
+node_modules
+.next
+dist
+build
+coverage
+.turbo
+.cache
+.venv
+venv
+__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.DS_Store
+target
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.ico
+*.mp4
+*.mov
+*.mp3
+*.wav
+*.woff
+*.woff2
+*.ttf
+*.otf
+*.sqlite
+*.db
+*.zip
+*.tar
+*.gz
+*.7z
+*.rar
+.env
+.env.*
+secrets.json
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+EOF_IGNORE
+  if [ -f .agentignore ]; then
+    cat .agentignore >> "$AGENT_DIR/.agentignore.effective"
+  fi
+  return 0
+}
+
+safe_copy(){
+  local src="$1" dest="$2"
+  if [ -d "$src" ]; then
+    mkdir -p "$dest"
+    rsync -a --exclude-from="$AGENT_DIR/.agentignore.effective" "$src"/ "$dest"/
+  else
+    mkdir -p "$(dirname "$dest")"
+    rsync -a --exclude-from="$AGENT_DIR/.agentignore.effective" "$src" "$dest"
+  fi
+}
+
+init_cmd(){
+  require_git
+  mkdir -p "$AGENT_DIR"
+  if [ ! -f .agentignore ]; then
+    cat > .agentignore <<'EOF_AGENTIGNORE'
+# Extra excludes for ChatGPT context bundles.
+# Defaults already exclude .git, .agent, node_modules, build outputs,
+# caches, archives, binaries, media, fonts, DB files, and common secrets.
+
+# Add repo-specific private/generated paths below.
+EOF_AGENTIGNORE
+    log "Created .agentignore"
+  fi
+  if [ ! -f "$AGENT_DIR/TASK_STATE.md" ]; then
+    cat > "$AGENT_DIR/TASK_STATE.md" <<'EOF_TASK'
+# Task State
+
+## Goal
+
+## Confirmed architecture
+
+## Decisions and constraints
+
+## Current status
+
+## Files currently relevant
+
+## Stale assumptions to ignore
+EOF_TASK
+    log "Created $AGENT_DIR/TASK_STATE.md"
+  fi
+  if ! grep -qxF ".agent/" .gitignore 2>/dev/null; then
+    printf '\n# ChatGPT repo agent artifacts\n.agent/\n' >> .gitignore
+    log "Added .agent/ to .gitignore"
+  fi
+  log "Initialized."
+}
+
+write_repo_shape(){
+  local files="$1" tree_out="$2" summary_out="$3"
+  require python3
+  python3 - "$files" "$tree_out" "$summary_out" <<'PY_SHAPE'
+from pathlib import Path
+from collections import Counter, defaultdict
+import sys
+files_path=Path(sys.argv[1]); tree_out=Path(sys.argv[2]); summary_out=Path(sys.argv[3])
+files=[line.strip() for line in files_path.read_text(errors='ignore').splitlines() if line.strip()]
+ext=Counter(); top=Counter(); depth=Counter(); dirs=Counter()
+for f in files:
+    p=Path(f)
+    suffix=p.suffix.lower() or '<none>'
+    ext[suffix]+=1
+    parts=p.parts
+    top[parts[0] if parts else f]+=1
+    depth[len(parts)]+=1
+    if len(parts)>1:
+        dirs['/'.join(parts[:2])]+=1
+
+# Build a compact directory tree from tracked files, capped per directory.
+children=defaultdict(set)
+for f in files:
+    parts=Path(f).parts
+    for i in range(len(parts)):
+        parent='/'.join(parts[:i])
+        child='/'.join(parts[:i+1])
+        children[parent].add(child)
+
+lines=[]
+def walk(node='', prefix='', level=0):
+    if level>4:
+        return
+    kids=sorted(children.get(node, []), key=lambda x:(('/' not in x[len(node)+1:] if node else '/' not in x), x))
+    max_kids=80 if level==0 else 50
+    shown=kids[:max_kids]
+    for child in shown:
+        name=Path(child).name
+        is_dir=child in children
+        lines.append(f'{prefix}{name}{"/" if is_dir else ""}')
+        if is_dir:
+            walk(child, prefix+'  ', level+1)
+    if len(kids)>max_kids:
+        lines.append(f'{prefix}... {len(kids)-max_kids} more entries omitted')
+walk()
+tree_out.write_text('\n'.join(lines)+'\n')
+
+out=[]
+out.append('# Repository Shape Summary')
+out.append('')
+out.append(f'Tracked files: {len(files):,}')
+out.append('')
+out.append('## Top-level entries by tracked file count')
+for k,v in top.most_common(40): out.append(f'- {k}: {v}')
+out.append('')
+out.append('## File extensions')
+for k,v in ext.most_common(40): out.append(f'- {k}: {v}')
+out.append('')
+out.append('## Common second-level directories')
+for k,v in dirs.most_common(60): out.append(f'- {k}: {v}')
+summary_out.write_text('\n'.join(out)+'\n')
+PY_SHAPE
+}
+
+scout_cmd(){
+  require git; require zip; require rsync; require python3; require_git
+  local do_compress=false include_common=true
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --compress) do_compress=true; shift;;
+      --no-common) include_common=false; shift;;
+      --help|-h) usage; exit 0;;
+      --) shift; break;;
+      *) break;;
+    esac
+  done
+  local base="${1:-$DEFAULT_BASE}"
+  cd "$(root)"
+  write_effective_ignore
+  rm -rf "$AGENT_DIR/scout"
+  mkdir -p "$AGENT_DIR/scout/meta" "$AGENT_DIR/scout/files"
+  {
+    echo "Repository: $(basename "$(pwd)")"
+    echo "Created at UTC: $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    echo "Mode: scout/tandem discovery bundle"
+    echo "Base branch: $base"
+    echo "Current branch: $(git branch --show-current)"
+    echo "HEAD: $(git rev-parse HEAD)"
+  } > "$AGENT_DIR/scout/meta/summary.txt"
+  git status --short > "$AGENT_DIR/scout/meta/status.txt"
+  git log --oneline --decorate -n 100 > "$AGENT_DIR/scout/meta/recent-commits.txt"
+  git ls-files > "$AGENT_DIR/scout/meta/repo-files.txt"
+  write_repo_shape "$AGENT_DIR/scout/meta/repo-files.txt" "$AGENT_DIR/scout/meta/repo-tree.txt" "$AGENT_DIR/scout/meta/repo-shape.md"
+  git diff --stat > "$AGENT_DIR/scout/meta/working-diff-stat.txt"
+  git diff --name-only > "$AGENT_DIR/scout/meta/working-changed-files.txt"
+  git diff --numstat > "$AGENT_DIR/scout/meta/working-numstat.txt" || true
+  if git rev-parse --verify "$base" >/dev/null 2>&1; then
+    git diff --stat "$base"...HEAD > "$AGENT_DIR/scout/meta/branch-diff-stat.txt" || true
+    git diff --name-only "$base"...HEAD > "$AGENT_DIR/scout/meta/branch-changed-files.txt" || true
+    git diff --numstat "$base"...HEAD > "$AGENT_DIR/scout/meta/branch-numstat.txt" || true
+  else
+    echo "Base branch '$base' not found" > "$AGENT_DIR/scout/meta/branch-diff-stat.txt"
+    : > "$AGENT_DIR/scout/meta/branch-changed-files.txt"; : > "$AGENT_DIR/scout/meta/branch-numstat.txt"
+  fi
+  cat > "$AGENT_DIR/scout/SCOUT_MODE.md" <<'EOF_SCOUT'
+# Scout Bundle
+
+This is intentionally a lightweight discovery bundle. It should be used to decide what to collect next, not to implement from incomplete context.
+
+Expected ChatGPT behavior:
+
+1. Act as Scout/Planner only.
+2. Infer likely architecture from repo metadata, names, configs, and diffs.
+3. Do not produce a code patch yet unless the user explicitly provided a full implementation bundle.
+4. Return exact copy-paste commands for the user to run next.
+5. Prefer narrow `rg`, `find`, `git diff`, and `chatgpt-agent pack --compress ...` commands.
+6. Classify context as GREEN/YELLOW/RED.
+
+Recommended command style:
+
+```bash
+mkdir -p .agent/requested
+chatgpt-agent capture auth-search -- 'rg -n "auth|session|middleware" src tests || true'
+chatgpt-agent pack --compress main .agent/requested/auth-search.txt src/auth tests/auth package.json README.md
+```
+EOF_SCOUT
+  if [ "$include_common" = true ]; then
+    local common=(README.md CHANGELOG.md CONTRIBUTING.md AGENTS.md CLAUDE.md package.json pyproject.toml requirements.txt Cargo.toml go.mod Dockerfile docker-compose.yml compose.yaml compose.yml Makefile .env.example tsconfig.json jsconfig.json)
+    for f in "${common[@]}"; do [ -e "$f" ] && safe_copy "$f" "$AGENT_DIR/scout/files/$f"; done
+  fi
+  [ -f "$AGENT_DIR/TASK_STATE.md" ] && safe_copy "$AGENT_DIR/TASK_STATE.md" "$AGENT_DIR/scout/files/.agent/TASK_STATE.md"
+  [ -f "$AGENT_DIR/AGENT_MEMORY.md" ] && safe_copy "$AGENT_DIR/AGENT_MEMORY.md" "$AGENT_DIR/scout/files/.agent/AGENT_MEMORY.md"
+  rm -f "$AGENT_DIR/scout.zip"; (cd "$AGENT_DIR/scout" && zip -r ../scout.zip . >/dev/null)
+  log "Created $AGENT_DIR/scout.zip"
+  size_cmd "$AGENT_DIR/scout" || true
+  if [ "$do_compress" = true ]; then
+    compress_cmd "$AGENT_DIR/scout" "$AGENT_DIR/compressed-scout"
+    rm -f "$AGENT_DIR/compressed-scout.zip"; (cd "$AGENT_DIR/compressed-scout" && zip -r ../compressed-scout.zip . >/dev/null)
+    handoff "$AGENT_DIR/compressed-scout.zip" >/dev/null || true
+  else
+    handoff "$AGENT_DIR/scout.zip" >/dev/null || true
+  fi
+  log "Next: upload the scout zip, then run: chatgpt-agent prompt --scout \"<your task>\""
+}
+
+capture_cmd(){
+  require_git
+  local name="${1:-}"; [ -n "$name" ] || fatal "provide a capture name"
+  shift || true
+  [ "${1:-}" = "--" ] && shift || true
+  local command="$*"; [ -n "$command" ] || fatal "provide a command to capture"
+  cd "$(root)"
+  mkdir -p "$AGENT_DIR/requested"
+  local safe_name; safe_name="$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')"
+  local out="$AGENT_DIR/requested/${safe_name}.txt"
+  local tmp="$out.tmp"
+  set +e
+  bash -lc "$command" > "$tmp" 2>&1
+  local st=$?
+  set -e
+  {
+    echo "# Captured command output"
+    echo "Created at UTC: $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    echo "Working directory: $(pwd)"
+    echo "Command: $command"
+    echo "Exit code: $st"
+    echo
+    echo '```text'
+    cat "$tmp"
+    echo '```'
+  } > "$out"
+  rm -f "$tmp"
+  log "Captured command output to $out"
+  log "Include it in the next bundle, for example: chatgpt-agent pack --compress $DEFAULT_BASE $out <paths ChatGPT requested>"
+}
+
+pack_cmd(){
+  require git; require rsync; require zip; require_git
+  local do_compress=false include_changed=true
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --compress) do_compress=true; shift;;
+      --no-changed) include_changed=false; shift;;
+      --help|-h) usage; exit 0;;
+      --) shift; break;;
+      *) break;;
+    esac
+  done
+  local base="${1:-$DEFAULT_BASE}"; [ "$#" -gt 0 ] && shift || true
+  cd "$(root)"
+  write_effective_ignore
+  rm -rf "$AGENT_DIR/context"
+  mkdir -p "$AGENT_DIR/context/meta" "$AGENT_DIR/context/files"
+  {
+    echo "Repository: $(basename "$(pwd)")"
+    echo "Created at UTC: $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    echo "Base branch: $base"
+    echo "Current branch: $(git branch --show-current)"
+    echo "HEAD: $(git rev-parse HEAD)"
+  } > "$AGENT_DIR/context/meta/summary.txt"
+  git status --short > "$AGENT_DIR/context/meta/status.txt"
+  git log --oneline --decorate -n 80 > "$AGENT_DIR/context/meta/recent-commits.txt"
+  git ls-files > "$AGENT_DIR/context/meta/repo-files.txt"
+  git diff --stat > "$AGENT_DIR/context/meta/working-diff-stat.txt"
+  git diff > "$AGENT_DIR/context/meta/working.patch"
+  if git rev-parse --verify "$base" >/dev/null 2>&1; then
+    git diff --stat "$base"...HEAD > "$AGENT_DIR/context/meta/branch-diff-stat.txt" || true
+    git diff --name-only "$base"...HEAD > "$AGENT_DIR/context/meta/branch-changed-files.txt" || true
+    git diff "$base"...HEAD > "$AGENT_DIR/context/meta/branch.patch" || true
+  else
+    echo "Base branch '$base' not found" > "$AGENT_DIR/context/meta/branch-diff-stat.txt"
+    : > "$AGENT_DIR/context/meta/branch-changed-files.txt"; : > "$AGENT_DIR/context/meta/branch.patch"
+  fi
+  local common=(README.md CHANGELOG.md CONTRIBUTING.md AGENTS.md CLAUDE.md package.json package-lock.json pnpm-lock.yaml yarn.lock bun.lockb pyproject.toml requirements.txt requirements-dev.txt poetry.lock uv.lock Cargo.toml Cargo.lock go.mod go.sum Dockerfile docker-compose.yml compose.yaml compose.yml Makefile .env.example tsconfig.json jsconfig.json vite.config.ts vite.config.js next.config.js next.config.mjs eslint.config.js .eslintrc .prettierrc)
+  for f in "${common[@]}"; do [ -e "$f" ] && safe_copy "$f" "$AGENT_DIR/context/files/$f"; done
+  [ -f "$AGENT_DIR/TASK_STATE.md" ] && safe_copy "$AGENT_DIR/TASK_STATE.md" "$AGENT_DIR/context/files/.agent/TASK_STATE.md"
+  [ -f "$AGENT_DIR/AGENT_MEMORY.md" ] && safe_copy "$AGENT_DIR/AGENT_MEMORY.md" "$AGENT_DIR/context/files/.agent/AGENT_MEMORY.md"
+  for p in "$@"; do [ -e "$p" ] && safe_copy "$p" "$AGENT_DIR/context/files/$p" || log "Warning: missing path: $p"; done
+  if [ "$include_changed" = true ] && [ -s "$AGENT_DIR/context/meta/branch-changed-files.txt" ]; then
+    while IFS= read -r f; do [ -e "$f" ] && safe_copy "$f" "$AGENT_DIR/context/files/$f"; done < "$AGENT_DIR/context/meta/branch-changed-files.txt"
+  fi
+  rm -f "$AGENT_DIR/context.zip"; (cd "$AGENT_DIR/context" && zip -r ../context.zip . >/dev/null)
+  log "Created $AGENT_DIR/context.zip"
+  size_cmd "$AGENT_DIR/context" || true
+  if [ "$do_compress" = true ]; then
+    compress_cmd "$AGENT_DIR/context" "$AGENT_DIR/compressed"
+    rm -f "$AGENT_DIR/compressed-context.zip"; (cd "$AGENT_DIR/compressed" && zip -r ../compressed-context.zip . >/dev/null)
+    handoff "$AGENT_DIR/compressed-context.zip" >/dev/null || true
+  else
+    handoff "$AGENT_DIR/context.zip" >/dev/null || true
+  fi
+  log "Next: upload the zip, then run: chatgpt-agent prompt \"<your task>\""
+}
+
+write_prompt_from_template(){
+  local template="$1" out="$2" task="$3"
+  require python3
+  CHATGPT_AGENT_TASK="$task" python3 - "$template" "$out" <<'PY_WRITE_PROMPT'
+from pathlib import Path
+import os
+import sys
+template = Path(sys.argv[1])
+out = Path(sys.argv[2])
+text = template.read_text()
+text = text.replace('__CHATGPT_AGENT_TASK__', os.environ.get('CHATGPT_AGENT_TASK', ''))
+out.write_text(text)
+PY_WRITE_PROMPT
+}
+
+prompt_cmd(){
+  require_git
+  require python3
+  local mode="implement"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --scout|--tandem) mode="scout"; shift;;
+      --implement) mode="implement"; shift;;
+      --help|-h) usage; exit 0;;
+      --) shift; break;;
+      *) break;;
+    esac
+  done
+  local task="${1:-}"; [ -n "$task" ] || fatal "provide a task description"
+  mkdir -p "$AGENT_DIR"
+  local template="$AGENT_DIR/prompt.txt.template"
+  if [ "$mode" = "scout" ]; then
+    cat > "$template" <<'EOF_PROMPT'
+You are acting as the Scout/Planner in a tandem coding workflow.
+
+You do not have direct repository access. I uploaded a lightweight scout bundle generated from my local repo. I do not know which files are relevant yet.
+
+Task:
+__CHATGPT_AGENT_TASK__
+
+Your job in this turn:
+1. Inspect the scout bundle only for repo shape, names, configs, current branch status, recent commits, and changed-file metadata.
+2. Do not write code yet.
+3. Do not produce a patch yet.
+4. Classify the current context as GREEN/YELLOW/RED for implementation.
+5. If context is not GREEN, return one exact copy-pasteable terminal command block for me to run next.
+6. The command block should collect the narrowest useful next context bundle using rg/find/git/chatgpt-agent.
+7. Prefer writing search outputs under .agent/requested/ via chatgpt-agent capture, then packing those outputs plus exact source/test paths.
+8. Ask for broad directories only when file names alone are insufficient.
+
+Command style you may request:
+
+```bash
+mkdir -p .agent/requested
+chatgpt-agent capture feature-search -- 'rg -n "keyword1|keyword2|ImportantType" src tests docs || true'
+chatgpt-agent pack --compress main .agent/requested/feature-search.txt src/relevant tests/relevant README.md package.json
+```
+
+Return format:
+- Context status: GREEN/YELLOW/RED
+- What I can infer
+- What is missing
+- Exact next command to run
+- What file to upload after running it
+EOF_PROMPT
+  else
+    cat > "$template" <<'EOF_PROMPT'
+You are acting as a multi-role coding agent for this repository.
+
+You do not have direct repository access. I uploaded a context bundle generated from my local repo.
+
+Task:
+__CHATGPT_AGENT_TASK__
+
+Workflow:
+1. Act as Planner first.
+2. Infer architecture and affected areas from the bundle.
+3. Classify current working context as GREEN/YELLOW/RED.
+4. Ask for exact missing files only if truly necessary.
+5. If enough context exists, act as Implementer and produce the smallest safe patch.
+6. Then act as Reviewer and critique your patch.
+7. Then act as Tester and tell me exact commands to run locally.
+
+Rules:
+- Do not invent files, functions, APIs, or behavior not shown in the context.
+- Prefer minimal changes.
+- Return code changes as a unified diff that I can apply with git apply.
+- Include docs/test updates when relevant.
+- Separate confirmed facts from assumptions.
+- Do not include a full rewritten file unless a unified diff is impossible.
+EOF_PROMPT
+  fi
+  write_prompt_from_template "$template" "$AGENT_DIR/prompt.txt" "$task"
+  rm -f "$template"
+  copy_text "$AGENT_DIR/prompt.txt"
+  log "Created $AGENT_DIR/prompt.txt"
+}
+
+apply_cmd(){
+  require git; require_git
+  local patch="${1:-}"; [ -f "$patch" ] || fatal "patch file not found: $patch"; shift || true
+  cd "$(root)"
+  mkdir -p "$AGENT_DIR/runs"
+  local run="$AGENT_DIR/runs/$(date +"%Y%m%d-%H%M%S")"; mkdir -p "$run"
+  cp "$patch" "$run/proposed.patch"
+  if git apply --check "$patch" > "$run/apply-check.log" 2>&1; then
+    log "Patch check passed. Applying."
+    git apply "$patch"
+  else
+    log "Patch check failed:"; cat "$run/apply-check.log" >&2 || true; exit 1
+  fi
+  git diff --stat > "$run/diff-stat-after-apply.txt"; git diff > "$run/diff-after-apply.patch"
+  if [ "$#" -gt 0 ]; then
+    log "Running: $*"; set +e; bash -lc "$*" > "$run/command.log" 2>&1; local st=$?; set -e; echo "$st" > "$run/command-exit-code.txt"
+    [ "$st" -eq 0 ] && log "Command passed." || { log "Command failed ($st). Tail:"; tail -n 100 "$run/command.log" >&2 || true; }
+  fi
+  log "Run artifacts: $run"
+}
+
+report_cmd(){
+  require git; require zip; require_git
+  cd "$(root)"
+  rm -rf "$AGENT_DIR/feedback"; mkdir -p "$AGENT_DIR/feedback"
+  git status --short > "$AGENT_DIR/feedback/status.txt"
+  git diff --stat > "$AGENT_DIR/feedback/current-diff-stat.txt"
+  git diff > "$AGENT_DIR/feedback/current.patch"
+  git log --oneline --decorate -n 30 > "$AGENT_DIR/feedback/recent-commits.txt"
+  if [ "$#" -gt 0 ]; then set +e; bash -lc "$*" > "$AGENT_DIR/feedback/command.log" 2>&1; local st=$?; set -e; echo "$st" > "$AGENT_DIR/feedback/command-exit-code.txt"; fi
+  cat > "$AGENT_DIR/feedback/next-prompt.txt" <<'EOF_NEXT'
+Continue as Tester + Implementer.
+
+I uploaded feedback from my local repo after applying/running the previous patch.
+
+Please:
+1. Read the current diff, status, and logs.
+2. Diagnose any failures.
+3. Classify the current working context as GREEN/YELLOW/RED.
+4. Produce the next minimal git-apply unified diff patch.
+5. Include exact commands to run after applying it.
+EOF_NEXT
+  rm -f "$AGENT_DIR/feedback.zip"; (cd "$AGENT_DIR/feedback" && zip -r ../feedback.zip . >/dev/null)
+  compress_cmd "$AGENT_DIR/feedback" "$AGENT_DIR/compressed-feedback"
+  rm -f "$AGENT_DIR/compressed-feedback.zip"; (cd "$AGENT_DIR/compressed-feedback" && zip -r ../compressed-feedback.zip . >/dev/null)
+  copy_text "$AGENT_DIR/feedback/next-prompt.txt"
+  handoff "$AGENT_DIR/compressed-feedback.zip" >/dev/null || true
+  log "Created $AGENT_DIR/compressed-feedback.zip"
+}
+
+size_cmd(){
+  require python3
+  local target="${1:-$AGENT_DIR/context}"; [ -e "$target" ] || fatal "path not found: $target"
+  python3 - "$target" <<'PY_SIZE'
+import os, sys
+from pathlib import Path
+root=Path(sys.argv[1])
+text_exts={'.txt','.md','.py','.js','.jsx','.ts','.tsx','.json','.yml','.yaml','.toml','.ini','.cfg','.rs','.go','.java','.kt','.swift','.c','.h','.cpp','.hpp','.css','.scss','.html','.sql','.sh','.patch','.diff','.lock','.xml','.csv'}
+skip={'.git','node_modules','dist','build','coverage','.next','.venv','venv','__pycache__'}
+def is_text(p): return p.suffix.lower() in text_exts or p.name in {'Dockerfile','Makefile','.env.example'}
+def tok(s): return max(1,len(s)//4)
+paths=[root] if root.is_file() else []
+if root.is_dir():
+  for d, ds, fs in os.walk(root):
+    ds[:]=[x for x in ds if x not in skip]
+    for f in fs: paths.append(Path(d)/f)
+rows=[]; total=0; chars=0
+for p in paths:
+  if not p.is_file() or not is_text(p): continue
+  try: s=p.read_text(errors='ignore')
+  except Exception: continue
+  t=tok(s); total+=t; chars+=len(s); rows.append((t,len(s),str(p)))
+rows.sort(reverse=True)
+print(f'Estimated text files: {len(rows)}')
+print(f'Estimated chars:      {chars:,}')
+print(f'Estimated tokens:     {total:,}')
+print('\nLargest files:')
+for t,c,p in rows[:20]: print(f'{t:>9,} tokens  {c:>10,} chars  {p}')
+status='GREEN' if total<30000 else 'YELLOW' if total<90000 else 'RED'
+print(f'\nContext size status: {status}')
+PY_SIZE
+}
+
+compress_cmd(){
+  require python3
+  local input="${1:-$AGENT_DIR/context}" output="${2:-$AGENT_DIR/compressed}"
+  [ -e "$input" ] || fatal "input path not found: $input"
+  rm -rf "$output"; mkdir -p "$output"
+  python3 - "$input" "$output" "${MAX_FULL_FILE_TOKENS:-6000}" "${MAX_PATCH_TOKENS:-30000}" "${MAX_LOG_TOKENS:-12000}" <<'PY_COMPRESS'
+import os,re,sys,shutil
+from pathlib import Path
+src=Path(sys.argv[1]); dst=Path(sys.argv[2]); max_file=int(sys.argv[3]); max_patch=int(sys.argv[4]); max_log=int(sys.argv[5])
+TEXT={'.txt','.md','.py','.js','.jsx','.ts','.tsx','.json','.yml','.yaml','.toml','.ini','.cfg','.rs','.go','.java','.kt','.swift','.c','.h','.cpp','.hpp','.css','.scss','.html','.sql','.sh','.patch','.diff','.xml','.csv','.env','.example'}
+FULL={'README.md','TASK_STATE.md','AGENT_MEMORY.md','AGENTS.md','CLAUDE.md','package.json','pyproject.toml','requirements.txt','docker-compose.yml','compose.yml','compose.yaml','Dockerfile','Makefile','.env.example','summary.txt','status.txt','branch-changed-files.txt','branch-diff-stat.txt','working-diff-stat.txt','current-diff-stat.txt','command-exit-code.txt'}
+DROP_DIR={'.git','node_modules','dist','build','coverage','.next','.turbo','.venv','venv','__pycache__','.pytest_cache','.mypy_cache','.ruff_cache','.cache','target'}
+DROP_EXT={'.png','.jpg','.jpeg','.gif','.webp','.ico','.pdf','.zip','.tar','.gz','.mp4','.mov','.mp3','.wav','.woff','.woff2','.ttf','.otf','.sqlite','.db'}
+ERR=['error','failed','failure','exception','traceback','assert','expected','received','panic','fatal','undefined','cannot find','not found','typeerror','referenceerror','syntaxerror']
+SECRET=[re.compile(r'(?i)(api[_-]?key|secret|token|password|private[_-]?key)\s*[:=]\s*["\']?[^"\'\s]+')]
+def tokens(s): return max(1,len(s)//4)
+def texty(p): return p.name in FULL or p.suffix.lower() in TEXT or p.name in {'Dockerfile','Makefile'}
+def drop(p): return bool(set(p.parts)&DROP_DIR) or p.suffix.lower() in DROP_EXT
+def read(p): return p.read_text(errors='ignore')
+def red(s):
+  for pat in SECRET: s=pat.sub(lambda m:m.group(1)+'=REDACTED',s)
+  return s
+def write(p,s): p.parent.mkdir(parents=True,exist_ok=True); p.write_text(red(s))
+def rel(p): return p.relative_to(src)
+def log_comp(s):
+  lines=s.splitlines(); picked=[]
+  for i,l in enumerate(lines):
+    if any(e in l.lower() for e in ERR): picked+=lines[max(0,i-4):min(len(lines),i+8)]+['...']
+  out=['# Compressed log','','## Error-focused excerpts']+picked[:1000]+['','## Tail']+lines[-160:]
+  r='\n'.join(out)
+  while tokens(r)>max_log and len(out)>120: out=out[:int(len(out)*.85)]; r='\n'.join(out)
+  return r
+def patch_comp(s):
+  if tokens(s)<=max_patch: return s
+  chunks=[]; cur=[]; name='unknown'
+  for l in s.splitlines():
+    if l.startswith('diff --git '):
+      if cur: chunks.append((name,'\n'.join(cur)))
+      name=l; cur=[l]
+    else: cur.append(l)
+  if cur: chunks.append((name,'\n'.join(cur)))
+  rows=[]
+  for name,ch in chunks:
+    a=sum(1 for l in ch.splitlines() if l.startswith('+') and not l.startswith('+++'))
+    r=sum(1 for l in ch.splitlines() if l.startswith('-') and not l.startswith('---'))
+    heads=[l for l in ch.splitlines() if l.startswith(('diff --git','index ','--- ','+++ ','@@'))]
+    rows.append((a+r,name,a,r,heads[:100],ch))
+  rows.sort(reverse=True)
+  out=['# Compressed patch','','Full patch exceeded budget; this contains summaries and selected diffs.','','## Changed files']
+  for _,n,a,r,_,_ in rows: out.append(f'- {n} (+{a}/-{r})')
+  out+=['','## Hunk headers']
+  for _,n,a,r,h,_ in rows: out+=['',f'### {n} (+{a}/-{r})']+h
+  res='\n'.join(out)+'\n\n## Selected full chunks\n'
+  for _,n,a,r,_,ch in rows:
+    cand=res+f'\n\n### {n} full diff\n\n```diff\n{ch}\n```\n'
+    if tokens(cand)<=max_patch: res=cand
+  return res
+def code_summary(p,s):
+  lines=s.splitlines(); out=[f'# Compressed file: {p}','','Original estimate: {:,} tokens, {:,} lines'.format(tokens(s),len(lines)),'','## Header / imports']+lines[:140]
+  pats=[r'^\s*(export\s+)?(async\s+)?function\s+\w+',r'^\s*(export\s+)?class\s+\w+',r'^\s*(export\s+)?interface\s+\w+',r'^\s*(export\s+)?type\s+\w+',r'^\s*(export\s+)?const\s+\w+\s*=',r'^\s*def\s+\w+',r'^\s*class\s+\w+',r'^\s*pub\s+fn\s+\w+',r'^\s*fn\s+\w+',r'^\s*func\s+\w+']
+  out+=['','## Declarations and nearby context']; seen=set()
+  for i,l in enumerate(lines):
+    if any(re.search(pat,l) for pat in pats):
+      a=max(0,i-4); b=min(len(lines),i+24)
+      if (a,b) in seen: continue
+      seen.add((a,b)); out+=['',f'### Around line {i+1}']+lines[a:b]
+  out+=['','## Tail']+lines[-100:]
+  return '\n'.join(out)
+def copy_one(p):
+  if drop(p) or not texty(p): return
+  try: s=read(p)
+  except Exception: return
+  target=dst/rel(p); low=p.name.lower()
+  if low.endswith(('.log','.out')): write(target.with_suffix(target.suffix+'.compressed.md'), log_comp(s))
+  elif low.endswith(('.patch','.diff')): write(target, patch_comp(s))
+  elif p.name in FULL or tokens(s)<=max_file: target.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(p,target)
+  else: write(target.with_suffix(target.suffix+'.compressed.md'), code_summary(p,s))
+paths=[src] if src.is_file() else list(src.rglob('*'))
+raw=0
+for p in paths:
+  if p.is_file() and not drop(p) and texty(p):
+    try: raw+=tokens(read(p))
+    except Exception: pass
+  if p.is_file(): copy_one(p)
+kept=0; rows=[]
+for p in dst.rglob('*'):
+  if p.is_file() and texty(p):
+    try: t=tokens(read(p)); kept+=t; rows.append((t,p.relative_to(dst)))
+    except Exception: pass
+rows.sort(reverse=True)
+man=['# Compression Manifest','',f'Raw estimated tokens: {raw:,}',f'Kept estimated tokens: {kept:,}']
+if raw: man.append(f'Compression ratio: {raw/max(1,kept):.2f}:1')
+man+=['','## Largest kept files']+[f'- {t:,} tokens: `{p}`' for t,p in rows[:50]]
+write(dst/'COMPRESSION_MANIFEST.md','\n'.join(man))
+PY_COMPRESS
+  log "Compressed context written to: $output"
+  [ -f "$output/COMPRESSION_MANIFEST.md" ] && cat "$output/COMPRESSION_MANIFEST.md" >&2
+}
+
+reset_cmd(){
+  require git; require zip; require_git
+  local task="${1:-}"; [ -n "$task" ] || fatal "provide task description"; local base="${2:-$DEFAULT_BASE}"
+  cd "$(root)"; rm -rf "$AGENT_DIR/reset"; mkdir -p "$AGENT_DIR/reset"
+  git status --short > "$AGENT_DIR/reset/status.txt"; git diff --stat > "$AGENT_DIR/reset/current-diff-stat.txt"; git diff > "$AGENT_DIR/reset/current.patch"; git log --oneline --decorate -n 30 > "$AGENT_DIR/reset/recent-commits.txt"; git ls-files > "$AGENT_DIR/reset/repo-files.txt"
+  [ -f "$AGENT_DIR/AGENT_MEMORY.md" ] && cp "$AGENT_DIR/AGENT_MEMORY.md" "$AGENT_DIR/reset/AGENT_MEMORY.md"
+  [ -f "$AGENT_DIR/TASK_STATE.md" ] && cp "$AGENT_DIR/TASK_STATE.md" "$AGENT_DIR/reset/TASK_STATE.md"
+  git rev-parse --verify "$base" >/dev/null 2>&1 && git diff --name-only "$base"...HEAD > "$AGENT_DIR/reset/branch-changed-files.txt" || true
+  cat > "$AGENT_DIR/reset/PROMPT.txt" <<EOF_RESET
+Context reset.
+
+Use the uploaded bundle as the source of truth.
+Ignore previous chat history unless it is repeated in AGENT_MEMORY.md or TASK_STATE.md.
+
+Task:
+$task
+
+Please:
+1. Reconstruct current task state.
+2. Classify current context as GREEN/YELLOW/RED.
+3. Ask for exact missing files if needed.
+4. Otherwise produce the next minimal git-apply unified diff patch.
+EOF_RESET
+  rm -f "$AGENT_DIR/reset-context.zip"; (cd "$AGENT_DIR/reset" && zip -r ../reset-context.zip . >/dev/null)
+  copy_text "$AGENT_DIR/reset/PROMPT.txt"; handoff "$AGENT_DIR/reset-context.zip" >/dev/null || true
+  log "Created $AGENT_DIR/reset-context.zip"
+}
+
+cmd="${1:-}"; [ -n "$cmd" ] || { usage; exit 1; }; shift || true
+case "$cmd" in
+  init) init_cmd "$@";;
+  scout) scout_cmd "$@";;
+  pack) pack_cmd "$@";;
+  prompt) prompt_cmd "$@";;
+  capture) capture_cmd "$@";;
+  apply) apply_cmd "$@";;
+  report) report_cmd "$@";;
+  compress) compress_cmd "$@";;
+  size) size_cmd "$@";;
+  handoff) handoff "$@";;
+  reset-context) reset_cmd "$@";;
+  version|--version|-v) echo "$VERSION";;
+  help|--help|-h) usage;;
+  *) usage; exit 1;;
+esac

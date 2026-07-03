@@ -1,0 +1,14 @@
+# Copy to .agentignore inside your target repository and add repo-specific excludes.
+
+.env
+.env.*
+!.env.example
+secrets.json
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+private/
+exports/
+dumps/

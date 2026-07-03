@@ -1,0 +1,4 @@
+.agent/
+*.patch
+*.rej
+.DS_Store

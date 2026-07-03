@@ -1,0 +1,5 @@
+alias ai-pack='chatgpt-agent pack --compress'
+alias ai-prompt='chatgpt-agent prompt'
+alias ai-apply='chatgpt-agent apply'
+alias ai-report='chatgpt-agent report'
+alias ai-reset='chatgpt-agent reset-context'
