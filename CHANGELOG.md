@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+Adds OpenCode-inspired role pipeline prompts for ChatGPT chat-window workflows.
+
+- Added `chatgpt-agent prompt --pipeline` for planner/debater/implementer/reviewer/security/tester/linter/commit-msg role sequencing
+- Added `chatgpt-agent pipeline` and `agent-pipeline` as shortcuts for pipeline prompt generation
+- Added `docs/pipeline-mode.md` and `prompts/pipeline.md`
+- Updated install, smoke tests, README, workflow docs, and tandem-mode docs
+- Kept the local-first boundary: ChatGPT still returns patches and exact local commands instead of editing/running directly
+
 ## 0.2.1
 
 Fixes scout prompt generation on POSIX shells and improves Debian/X11 clipboard behavior.

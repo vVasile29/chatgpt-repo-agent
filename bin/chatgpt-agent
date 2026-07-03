@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.2.1"
+VERSION="0.3.0"
 AGENT_DIR="${CHATGPT_AGENT_DIR:-.agent}"
 DEFAULT_BASE="${CHATGPT_AGENT_BASE:-main}"
 
@@ -12,7 +12,8 @@ chatgpt-agent - local patch-loop bridge for ChatGPT coding workflows
 Usage:
   chatgpt-agent init
   chatgpt-agent scout [--compress] [--no-common] [base-branch]
-  chatgpt-agent prompt [--scout] "task description"
+  chatgpt-agent prompt [--scout|--pipeline] "task description"
+  chatgpt-agent pipeline "task description"
   chatgpt-agent capture name -- "command to run"
   chatgpt-agent pack [--compress] [--no-changed] [base-branch] [paths...]
   chatgpt-agent apply path/to/patch.diff [test command...]
@@ -31,6 +32,8 @@ Typical tandem loop:
   # ChatGPT replies with exact commands to collect needed files/searches
   chatgpt-agent pack --compress main src/relevant tests/relevant .agent/requested/search.txt
   chatgpt-agent prompt "Implement X safely and return a git-apply patch."
+  # Optional: use the OpenCode-inspired role pipeline prompt instead
+  chatgpt-agent prompt --pipeline "Implement X safely."
   # upload .agent/compressed-context.zip and paste .agent/prompt.txt
   chatgpt-agent apply ~/Downloads/chatgpt.patch "npm test"
   chatgpt-agent report "npm test"
@@ -468,6 +471,7 @@ prompt_cmd(){
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --scout|--tandem) mode="scout"; shift;;
+      --pipeline) mode="pipeline"; shift;;
       --implement) mode="implement"; shift;;
       --help|-h) usage; exit 0;;
       --) shift; break;;
@@ -511,6 +515,53 @@ Return format:
 - Exact next command to run
 - What file to upload after running it
 EOF_PROMPT
+  elif [ "$mode" = "pipeline" ]; then
+    cat > "$template" <<'EOF_PROMPT'
+You are acting as an OpenCode-inspired role pipeline inside one ChatGPT chat.
+
+You do not have direct repository access. I uploaded a context bundle generated from my local repo. My machine owns Git, tests, build tools, and final approval. You own planning, review, patch generation, and test/lint command selection.
+
+Task:
+__CHATGPT_AGENT_TASK__
+
+Pipeline roles:
+1. **Scout/Planner** — inspect the uploaded context, infer architecture, classify context as GREEN/YELLOW/RED, and write a concrete plan. If context is not GREEN, stop and ask for one exact command block to collect missing files/searches.
+2. **Plan Reviewer / Debater** — critique the plan for unnecessary complexity, missing edge cases, compatibility, security, and test gaps. If the plan is weak, revise it before implementation.
+3. **Implementer** — produce the smallest safe unified diff patch. In this ChatGPT workflow, the implementer never edits files directly; it only returns a git-apply patch.
+4. **Reviewer** — review the proposed patch for correctness, maintainability, conventions, and edge cases. If issues are found, revise the patch before continuing.
+5. **Security Reviewer** — audit the patch for injection, secrets, auth/authorization mistakes, unsafe file/path handling, data exposure, dependency risk, and privilege/logic flaws.
+6. **Tester** — choose exact local test commands for me to run. Avoid long-running servers, watchers, REPLs, sleeps, curls, background processes, or destructive commands.
+7. **Linter** — choose exact lint/typecheck/format-check commands. Prefer check-only commands; do not request auto-fix/write commands unless the task explicitly requires formatting.
+8. **Commit Message** — draft a conventional commit message after the patch is approved.
+
+Rules:
+- Do not invent files, APIs, commands, or test scripts not supported by the uploaded context.
+- If the context is YELLOW or RED, do not produce a patch. Return one copy-pasteable terminal command block using `chatgpt-agent capture`, `rg`, `find`, `git`, and `chatgpt-agent pack --compress`.
+- If the context is GREEN, run the full role pipeline in your answer.
+- Keep role sections concise, but make each role's decision explicit.
+- Only the Implementer section may contain the patch.
+- Return code changes as a unified diff suitable for `git apply`.
+- Do not include full rewritten files unless a unified diff is impossible.
+- Include exact commands I should run after applying the patch.
+
+Output format when context is not GREEN:
+- Context status: GREEN/YELLOW/RED
+- Scout/Planner findings
+- Missing context
+- Exact next command to run
+- File to upload next
+
+Output format when context is GREEN:
+- Context status: GREEN
+- Planner
+- Plan Reviewer / Debater
+- Implementer patch
+- Reviewer
+- Security Reviewer
+- Tester commands
+- Linter commands
+- Commit message draft
+EOF_PROMPT
   else
     cat > "$template" <<'EOF_PROMPT'
 You are acting as a multi-role coding agent for this repository.
@@ -542,6 +593,10 @@ EOF_PROMPT
   rm -f "$template"
   copy_text "$AGENT_DIR/prompt.txt"
   log "Created $AGENT_DIR/prompt.txt"
+}
+
+pipeline_cmd(){
+  prompt_cmd --pipeline "$@"
 }
 
 apply_cmd(){
@@ -760,6 +815,7 @@ case "$cmd" in
   scout) scout_cmd "$@";;
   pack) pack_cmd "$@";;
   prompt) prompt_cmd "$@";;
+  pipeline) pipeline_cmd "$@";;
   capture) capture_cmd "$@";;
   apply) apply_cmd "$@";;
   report) report_cmd "$@";;

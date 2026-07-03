@@ -16,6 +16,8 @@ ChatGPT tells you exactly which rg/find/pack command to run next
 chatgpt-agent pack --compress → upload targeted context zip → paste implementation prompt
 ChatGPT returns a git-apply patch
 chatgpt-agent apply/report → upload feedback zip → next patch
+
+Optional pipeline mode adds explicit planner/debater/implementer/reviewer/security/tester/linter/commit-msg roles before the patch is accepted
 ```
 
 This is intentionally **not** a fully autonomous coding agent. It is a local bridge: your machine keeps repo access, Git, tests, secrets, and build tools; ChatGPT receives focused context bundles and returns auditable unified diffs.
@@ -49,7 +51,8 @@ cp bin/chatgpt-agent ~/.local/bin/
 cp bin/agent-compress ~/.local/bin/
 cp bin/agent-reset-context ~/.local/bin/
 cp bin/agent-scout ~/.local/bin/
-chmod +x ~/.local/bin/chatgpt-agent ~/.local/bin/agent-compress ~/.local/bin/agent-reset-context ~/.local/bin/agent-scout
+cp bin/agent-pipeline ~/.local/bin/
+chmod +x ~/.local/bin/chatgpt-agent ~/.local/bin/agent-compress ~/.local/bin/agent-reset-context ~/.local/bin/agent-scout ~/.local/bin/agent-pipeline
 ```
 
 Make sure `~/.local/bin` is on your `PATH`:
@@ -186,6 +189,30 @@ Paste the continuation prompt copied from:
 ```text
 .agent/feedback/next-prompt.txt
 ```
+
+## Pipeline mode
+
+Pipeline mode is inspired by OpenCode-style multi-agent coding pipelines, but it is adapted for a normal ChatGPT chat window. Instead of real subagents with repo access, one prompt asks ChatGPT to run the same role sequence explicitly:
+
+```text
+Scout/Planner -> Plan Reviewer/Debater -> Implementer -> Reviewer -> Security Reviewer -> Tester -> Linter -> Commit Message
+```
+
+Use it after a targeted context bundle is uploaded:
+
+```bash
+chatgpt-agent prompt --pipeline "Implement the requested feature safely."
+```
+
+Shortcut:
+
+```bash
+chatgpt-agent pipeline "Implement the requested feature safely."
+```
+
+Pipeline mode is best for non-trivial features, refactors, security-sensitive changes, and patches you want reviewed before applying. It still keeps the same local safety boundary: ChatGPT returns a unified diff, and you apply/test it locally.
+
+If context is not GREEN, the pipeline prompt tells ChatGPT to stop before implementation and request one exact `capture`/`pack` command block for the next upload.
 
 ## Direct pack mode
 
@@ -347,6 +374,24 @@ The prompt is written to:
 ```
 
 and copied to clipboard where possible.
+
+### `prompt --pipeline`
+
+Generates an OpenCode-inspired role pipeline prompt. Use this after uploading a targeted implementation bundle when you want explicit planning, plan critique, implementation, review, security review, test selection, lint selection, and commit-message drafting.
+
+```bash
+chatgpt-agent prompt --pipeline "Implement X safely."
+```
+
+The generated prompt preserves this project's local-first boundary: ChatGPT does not edit files or run commands. It returns a patch and exact commands for you to run locally.
+
+### `pipeline`
+
+Shortcut for `prompt --pipeline`.
+
+```bash
+chatgpt-agent pipeline "Implement X safely."
+```
 
 ### `apply`
 

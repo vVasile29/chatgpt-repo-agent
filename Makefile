@@ -5,6 +5,7 @@ test:
 	bash -n bin/agent-compress
 	bash -n bin/agent-reset-context
 	bash -n bin/agent-scout
+	bash -n bin/agent-pipeline
 	bin/chatgpt-agent version
 
 install:

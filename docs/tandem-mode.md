@@ -67,3 +67,20 @@ GREEN: enough current files/tests/diffs to patch safely
 YELLOW: enough to plan, but needs targeted files/searches before patching
 RED: stale or insufficient; reset or scout again
 ```
+
+## Combining tandem mode with pipeline mode
+
+Use scout mode to discover the right files, then pipeline mode to make ChatGPT reason through explicit roles before returning a patch.
+
+```bash
+chatgpt-agent scout --compress main
+chatgpt-agent prompt --scout "Implement the requested feature safely."
+```
+
+After ChatGPT gives you a targeted `capture`/`pack` command and you upload `.agent/compressed-context.zip`, switch to:
+
+```bash
+chatgpt-agent prompt --pipeline "Implement the requested feature safely."
+```
+
+This keeps file discovery narrow while adding an OpenCode-inspired role sequence for planning, critique, implementation, review, security review, test selection, lint selection, and commit-message drafting.

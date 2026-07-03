@@ -9,7 +9,8 @@ cp bin/chatgpt-agent "$BINDIR/chatgpt-agent"
 cp bin/agent-compress "$BINDIR/agent-compress"
 cp bin/agent-reset-context "$BINDIR/agent-reset-context"
 cp bin/agent-scout "$BINDIR/agent-scout"
-chmod +x "$BINDIR/chatgpt-agent" "$BINDIR/agent-compress" "$BINDIR/agent-reset-context" "$BINDIR/agent-scout"
+cp bin/agent-pipeline "$BINDIR/agent-pipeline"
+chmod +x "$BINDIR/chatgpt-agent" "$BINDIR/agent-compress" "$BINDIR/agent-reset-context" "$BINDIR/agent-scout" "$BINDIR/agent-pipeline"
 
 echo "Installed to $BINDIR"
 echo

@@ -90,3 +90,25 @@ Then pack the requested files/search outputs:
 ```bash
 chatgpt-agent pack --compress main .agent/requested/search-name.txt src/relevant tests/relevant
 ```
+
+## Pipeline prompt mode
+
+After a targeted context bundle is uploaded, use pipeline mode when the task should go through explicit review gates:
+
+```bash
+chatgpt-agent prompt --pipeline "Implement the requested change safely."
+```
+
+or:
+
+```bash
+chatgpt-agent pipeline "Implement the requested change safely."
+```
+
+The pipeline prompt asks ChatGPT to act through these roles in order:
+
+```text
+Scout/Planner -> Plan Reviewer/Debater -> Implementer -> Reviewer -> Security Reviewer -> Tester -> Linter -> Commit Message
+```
+
+If the context is not GREEN, ChatGPT should stop before implementation and ask for one exact `capture`/`pack` command block. If the context is GREEN, only the Implementer role should produce a unified diff patch; later roles review it and choose local commands for you to run.
